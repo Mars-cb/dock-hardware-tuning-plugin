@@ -130,6 +130,21 @@ def controls():
     modes = [s.strip("[]") for s in read(ASPM).split()]
     if modes:
         result["aspm"] = ([ASPM], modes, None)
+    for hwmon in sorted((SYS / "class/hwmon").glob("hwmon*")):
+        # NCT6798 channel 2 is a CPU-temperature-controlled fan candidate.
+        # Keep the selection tied to the sensor topology, not the hwmon number.
+        if (read(hwmon / "name") != "nct6798"
+                or read(hwmon / "pwm2_temp_sel") != "7"
+                or read(hwmon / "temp7_label") != "PECI Agent 0"
+                or read(hwmon / "pwm2_enable") not in ("1", "5")
+                or number(hwmon / "pwm2") is None
+                or number(hwmon / "fan2_input") is None
+                or not all(number(hwmon / ("pwm2_auto_point{}_temp".format(i))) is not None
+                           and number(hwmon / ("pwm2_auto_point{}_pwm".format(i))) is not None
+                           for i in range(1, 5))):
+            continue
+        result["cpu-fan:nct6798:2"] = ([hwmon / "pwm2", hwmon / "pwm2_enable"],
+                                       ["auto", "50", "70", "85", "100"], None)
     for pci, (device, hwmon) in gpus().items():
         level = device / "power_dpm_force_performance_level"
         if read(level):
@@ -151,6 +166,15 @@ def controls():
 
 
 def current(key, paths, hwmon):
+    if key == "cpu-fan:nct6798:2":
+        pwm, enable = paths
+        mode = read(enable)
+        duty = number(pwm)
+        if mode == "5":
+            return "auto"
+        if mode == "1" and duty is not None:
+            return str(round(100 * duty / 255))
+        return "mode=" + mode if mode else ""
     if hwmon:
         return fan_value(hwmon)
     values = {read(path) for path in paths}
@@ -270,6 +294,37 @@ def apply_fan(hwmon, value):
 
 
 def apply(key, value, paths, hwmon):
+    if key == "cpu-fan:nct6798:2":
+        pwm, enable = paths
+        previous_mode = read(enable)
+        previous_pwm = read(pwm)
+        if previous_mode not in ("1", "5") or not previous_pwm.isdigit():
+            raise ValueError("无法读取风扇原始设置")
+        try:
+            if value == "auto":
+                write(enable, "5")
+                if read(enable) != "5":
+                    raise ValueError("驱动未确认 Smart Fan IV 自动模式")
+                return
+            target = round(255 * int(value) / 100)
+            write(enable, "1")
+            write(pwm, str(target))
+            actual = number(pwm)
+            if read(enable) != "1" or actual is None or abs(actual - target) > 8:
+                raise ValueError("驱动未确认风扇设置")
+        except (OSError, ValueError) as error:
+            try:
+                if previous_mode == "1":
+                    write(enable, "1")
+                    write(pwm, previous_pwm)
+                else:
+                    write(enable, previous_mode)
+                if read(enable) != previous_mode:
+                    raise ValueError("驱动未确认原始风扇模式")
+            except (OSError, ValueError) as restore_error:
+                raise ValueError("风扇设置失败：{}；恢复原模式失败：{}".format(error, restore_error))
+            raise
+        return
     if hwmon:
         apply_fan(hwmon, value)
         return

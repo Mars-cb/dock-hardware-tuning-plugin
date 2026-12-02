@@ -186,6 +186,17 @@ Description describe(const QString &id)
             {"kyber", "用延迟目标控制请求队列，适合支持多队列的设备。"}
         }};
     }
+    if (id == QStringLiteral("cpu-fan:nct6798:2")) {
+        return {QStringLiteral("CPU 风扇（候选 2）"),
+                {{"auto", "自动"}, {"50", "固定 50%"}, {"70", "固定 70%"},
+                 {"85", "固定 85%"}, {"100", "固定 100%"}}, {
+            {"auto", "恢复主板 Smart Fan IV 自动调速曲线。"},
+            {"50", "固定 PWM 占空比 50%。通道 2 由 CPU 温度控制，实际连接需核实。"},
+            {"70", "固定 PWM 占空比 70%。通道 2 由 CPU 温度控制，实际连接需核实。"},
+            {"85", "固定 PWM 占空比 85%。转速以实际风扇读数为准。"},
+            {"100", "固定 PWM 占空比 100%。转速以实际风扇读数为准。"}
+        }};
+    }
     const QString pci = id.section(':', 1);
     if (id.startsWith(QStringLiteral("gpu:"))) {
         return {QStringLiteral("AMD GPU 性能 · %1").arg(pci),
@@ -874,7 +885,7 @@ private:
 
     static bool matches(const QString &id, const QString &requested, const QString &actual)
     {
-        return requested == actual || (id.startsWith("fan:") && requested.toInt() >= 70
+        return requested == actual || ((id.startsWith("fan:") || id.startsWith("cpu-fan:")) && requested.toInt() >= 50
                                         && actual.toInt() > 0 && qAbs(requested.toInt() - actual.toInt()) <= 3);
     }
 
@@ -904,7 +915,7 @@ private:
         if (selected < 0) {
             const auto label = actual.isEmpty() ? (id.startsWith("monitor:input:")
                 ? QStringLiteral("输入源未确认") : QStringLiteral("当前值暂无"))
-                : id.startsWith("fan:") && actual.toInt() > 0 ? QStringLiteral("手动 %1%").arg(actual)
+                : (id.startsWith("fan:") || id.startsWith("cpu-fan:")) && actual.toInt() > 0 ? QStringLiteral("手动 %1%").arg(actual)
                 : id == QStringLiteral("dirty-writeback") ? QStringLiteral("%1 秒").arg(actual.toInt() / 100.0)
                 : id == QStringLiteral("laptop-mode") ? QStringLiteral("%1 秒").arg(actual)
                 : actual;
