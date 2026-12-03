@@ -20,6 +20,7 @@ FAN_TOLERANCE_PERCENT = 3
 SERVICE = "io.github.DockHardwareTuning"
 OBJECT = "/io/github/DockHardwareTuning"
 LOGIN = "org.freedesktop.login1"
+CPU_FAN_AUTO = Path("/run/dock-hardware-tuning/cpu-fan-auto")
 
 
 def read(path):
@@ -170,8 +171,10 @@ def current(key, paths, hwmon):
         pwm, enable = paths
         mode = read(enable)
         duty = number(pwm)
-        if mode == "5":
+        if mode == "1" and CPU_FAN_AUTO.exists():
             return "auto"
+        if mode == "5":
+            return "firmware-auto"
         if mode == "1" and duty is not None:
             return str(round(100 * duty / 255))
         return "mode=" + mode if mode else ""
@@ -293,6 +296,58 @@ def apply_fan(hwmon, value):
         raise ValueError("风扇控制失败，已恢复自动：{}".format(error))
 
 
+def cpu_fan_target(temperature):
+    if temperature is None or not 0 <= temperature <= 125000:
+        raise ValueError("CPU 温度读数不可用")
+    for limit, percent in ((50000, 20), (65000, 50), (75000, 70),
+                           (85000, 80), (95000, 90)):
+        if temperature < limit:
+            return round(255 * percent / 100)
+    return 255
+
+
+def set_cpu_fan_pwm(paths, target):
+    pwm, enable = paths
+    if read(enable) != "1":
+        write(enable, "1")
+    if number(pwm) != target:
+        write(pwm, str(target))
+    actual = number(pwm)
+    if read(enable) != "1" or actual is None or abs(actual - target) > 8:
+        raise ValueError("驱动未确认风扇设置")
+
+
+def cpu_fan_fallback():
+    if not CPU_FAN_AUTO.exists():
+        return
+    for hwmon in (SYS / "class/hwmon").glob("hwmon*"):
+        if (read(hwmon / "name") == "nct6798"
+                and read(hwmon / "pwm2_temp_sel") == "7"
+                and read(hwmon / "temp7_label") == "PECI Agent 0"):
+            write(hwmon / "pwm2_enable", "5")
+            if read(hwmon / "pwm2_enable") != "5":
+                raise ValueError("无法恢复主板自动风扇模式")
+
+
+def update_cpu_fan_auto():
+    if not CPU_FAN_AUTO.exists():
+        return True
+    try:
+        control = controls().get("cpu-fan:nct6798:2")
+        if not control:
+            raise ValueError("CPU 风扇控制器不可用")
+        paths = control[0]
+        temperature = number(paths[0].parent / "temp7_input")
+        set_cpu_fan_pwm(paths, cpu_fan_target(temperature))
+    except (OSError, ValueError) as error:
+        print("CPU 风扇自动控制失败：{}".format(error), file=sys.stderr, flush=True)
+        try:
+            cpu_fan_fallback()
+        except (OSError, ValueError) as fallback_error:
+            print("恢复主板自动风扇模式失败：{}".format(fallback_error), file=sys.stderr, flush=True)
+    return True
+
+
 def apply(key, value, paths, hwmon):
     if key == "cpu-fan:nct6798:2":
         pwm, enable = paths
@@ -302,16 +357,14 @@ def apply(key, value, paths, hwmon):
             raise ValueError("无法读取风扇原始设置")
         try:
             if value == "auto":
-                write(enable, "5")
-                if read(enable) != "5":
-                    raise ValueError("驱动未确认 Smart Fan IV 自动模式")
+                temperature = number(pwm.parent / "temp7_input")
+                set_cpu_fan_pwm(paths, cpu_fan_target(temperature))
+                CPU_FAN_AUTO.write_text("1\n", encoding="ascii")
                 return
             target = round(255 * int(value) / 100)
-            write(enable, "1")
-            write(pwm, str(target))
-            actual = number(pwm)
-            if read(enable) != "1" or actual is None or abs(actual - target) > 8:
-                raise ValueError("驱动未确认风扇设置")
+            set_cpu_fan_pwm(paths, target)
+            if CPU_FAN_AUTO.exists():
+                CPU_FAN_AUTO.unlink()
         except (OSError, ValueError) as error:
             try:
                 if previous_mode == "1":
@@ -605,12 +658,17 @@ def serve():
                 print("Hardware apply failed: {}".format(error), file=sys.stderr, flush=True)
                 raise dbus.DBusException(str(error), name=SERVICE + ".ApplyFailed")
 
+    GLib.timeout_add_seconds(1, update_cpu_fan_auto)
+    update_cpu_fan_auto()
     name = dbus.service.BusName(SERVICE, bus=bus, do_not_queue=True)
     server = HardwareService(name, OBJECT)
     try:
         GLib.MainLoop().run()
     finally:
-        server.remove_from_connection()
+        try:
+            cpu_fan_fallback()
+        finally:
+            server.remove_from_connection()
 
 
 def request_hardware(key, value):
@@ -625,6 +683,9 @@ def request_hardware(key, value):
 
 
 def main(args):
+    if args == ["cpu-fan-fallback"]:
+        cpu_fan_fallback()
+        return
     if args == ["service"]:
         serve()
         return
