@@ -21,6 +21,7 @@ SERVICE = "io.github.DockHardwareTuning"
 OBJECT = "/io/github/DockHardwareTuning"
 LOGIN = "org.freedesktop.login1"
 CPU_FAN_AUTO = Path("/run/dock-hardware-tuning/cpu-fan-auto")
+GPU_FAN_AUTO_DIR = CPU_FAN_AUTO.parent
 
 
 def read(path):
@@ -66,10 +67,16 @@ def fan_range(hwmon):
     return None
 
 
-def fan_value(hwmon):
+def gpu_fan_marker(pci):
+    return GPU_FAN_AUTO_DIR / ("gpu-fan-" + pci + "-auto")
+
+
+def fan_value(hwmon, pci=None):
     mode = read(hwmon / "pwm1_enable")
-    if mode == "2":
+    if mode == "1" and pci and gpu_fan_marker(pci).exists():
         return "auto"
+    if mode == "2":
+        return "firmware-auto"
     duty = number(hwmon / "pwm1")
     limits = fan_range(hwmon)
     if mode == "1" and duty is not None and limits:
@@ -150,7 +157,7 @@ def controls():
         level = device / "power_dpm_force_performance_level"
         if read(level):
             result["gpu:" + pci] = ([level], GPU_LEVELS, None)
-        if hwmon and fan_range(hwmon) and fan_value(hwmon):
+        if hwmon and fan_range(hwmon) and fan_value(hwmon, pci) and number(hwmon / "temp1_input") is not None:
             result["fan:" + pci] = ([], FAN_LEVELS, hwmon)
     for name, device in disks().items():
         scheduler = device / "queue/scheduler"
@@ -179,7 +186,7 @@ def current(key, paths, hwmon):
             return str(round(100 * duty / 255))
         return "mode=" + mode if mode else ""
     if hwmon:
-        return fan_value(hwmon)
+        return fan_value(hwmon, key.split(":", 1)[1])
     values = {read(path) for path in paths}
     if key == "aspm" or key.startswith("scheduler:"):
         return next((s[1:-1] for s in next(iter(values)).split()
@@ -245,7 +252,7 @@ def telemetry():
                     "temperature": temperature,
                     "risk": temperature_risk(temperature, critical),
                     "rpm": number(hwmon / "fan1_input") if hwmon else None,
-                    "fan": fan_value(hwmon) if hwmon else "",
+                    "fan": fan_value(hwmon, pci) if hwmon else "",
                     "busy": number(device / "gpu_busy_percent"),
                     "memoryBusy": number(device / "mem_busy_percent"),
                     "vramUsed": number(device / "mem_info_vram_used"),
@@ -296,14 +303,18 @@ def apply_fan(hwmon, value):
         raise ValueError("风扇控制失败，已恢复自动：{}".format(error))
 
 
-def cpu_fan_target(temperature):
+def fan_percent(temperature):
     if temperature is None or not 0 <= temperature <= 125000:
-        raise ValueError("CPU 温度读数不可用")
+        raise ValueError("温度读数不可用")
     for limit, percent in ((50000, 20), (65000, 50), (75000, 70),
                            (85000, 80), (95000, 90)):
         if temperature < limit:
-            return round(255 * percent / 100)
-    return 255
+            return percent
+    return 100
+
+
+def cpu_fan_target(temperature):
+    return round(255 * fan_percent(temperature) / 100)
 
 
 def set_cpu_fan_pwm(paths, target):
@@ -348,6 +359,55 @@ def update_cpu_fan_auto():
     return True
 
 
+def set_gpu_fan_auto(pci, hwmon):
+    percent = fan_percent(number(hwmon / "temp1_input"))
+    limits = fan_range(hwmon)
+    if not limits:
+        raise ValueError("GPU 风扇占空比范围不可用")
+    low, high = limits
+    target = max(low, round(high * percent / 100))
+    actual = number(hwmon / "pwm1")
+    if (read(hwmon / "pwm1_enable") != "1" or actual is None
+            or abs(actual - target) * 100 > FAN_TOLERANCE_PERCENT * high):
+        apply_fan(hwmon, str(percent))
+
+
+def gpu_fan_fallback():
+    devices = gpus()
+    errors = []
+    for marker in GPU_FAN_AUTO_DIR.glob("gpu-fan-*-auto"):
+        pci = marker.name[len("gpu-fan-"):-len("-auto")]
+        hwmon = devices.get(pci, (None, None))[1]
+        if not hwmon:
+            errors.append(pci + " 设备不可用")
+            continue
+        try:
+            apply_fan(hwmon, "auto")
+        except (OSError, ValueError) as error:
+            errors.append(pci + " " + str(error))
+    if errors:
+        raise ValueError("GPU 风扇恢复驱动自动模式失败：" + "；".join(errors))
+
+
+def update_gpu_fan_auto():
+    devices = gpus()
+    for marker in GPU_FAN_AUTO_DIR.glob("gpu-fan-*-auto"):
+        pci = marker.name[len("gpu-fan-"):-len("-auto")]
+        hwmon = devices.get(pci, (None, None))[1]
+        try:
+            if not hwmon:
+                raise ValueError("GPU 风扇设备不可用")
+            set_gpu_fan_auto(pci, hwmon)
+        except (OSError, ValueError) as error:
+            print("GPU 风扇自动控制失败 {}：{}".format(pci, error), file=sys.stderr, flush=True)
+            if hwmon:
+                try:
+                    apply_fan(hwmon, "auto")
+                except (OSError, ValueError) as fallback_error:
+                    print("GPU 风扇回退失败 {}：{}".format(pci, fallback_error), file=sys.stderr, flush=True)
+    return True
+
+
 def apply(key, value, paths, hwmon):
     if key == "cpu-fan:nct6798:2":
         pwm, enable = paths
@@ -379,7 +439,19 @@ def apply(key, value, paths, hwmon):
             raise
         return
     if hwmon:
-        apply_fan(hwmon, value)
+        pci = key.split(":", 1)[1]
+        marker = gpu_fan_marker(pci)
+        if value == "auto":
+            try:
+                set_gpu_fan_auto(pci, hwmon)
+                marker.write_text("1\n", encoding="ascii")
+            except (OSError, ValueError):
+                apply_fan(hwmon, "auto")
+                raise
+        else:
+            apply_fan(hwmon, value)
+            if marker.exists():
+                marker.unlink()
         return
     changed = []
     try:
@@ -659,14 +731,19 @@ def serve():
                 raise dbus.DBusException(str(error), name=SERVICE + ".ApplyFailed")
 
     GLib.timeout_add_seconds(1, update_cpu_fan_auto)
+    GLib.timeout_add_seconds(1, update_gpu_fan_auto)
     update_cpu_fan_auto()
+    update_gpu_fan_auto()
     name = dbus.service.BusName(SERVICE, bus=bus, do_not_queue=True)
     server = HardwareService(name, OBJECT)
     try:
         GLib.MainLoop().run()
     finally:
         try:
-            cpu_fan_fallback()
+            try:
+                cpu_fan_fallback()
+            finally:
+                gpu_fan_fallback()
         finally:
             server.remove_from_connection()
 
@@ -684,7 +761,10 @@ def request_hardware(key, value):
 
 def main(args):
     if args == ["cpu-fan-fallback"]:
-        cpu_fan_fallback()
+        try:
+            cpu_fan_fallback()
+        finally:
+            gpu_fan_fallback()
         return
     if args == ["service"]:
         serve()

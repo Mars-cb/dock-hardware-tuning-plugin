@@ -187,7 +187,7 @@ Description describe(const QString &id)
         }};
     }
     if (id == QStringLiteral("cpu-fan:nct6798:2")) {
-        return {QStringLiteral("CPU 风扇（候选 2）"),
+        return {QStringLiteral("CPU 风扇"),
                 {{"auto", "自动"}, {"firmware-auto", "主板自动"}, {"50", "固定 50%"}, {"70", "固定 70%"},
                  {"85", "固定 85%"}, {"100", "固定 100%"}}, {
             {"auto", "按 CPU 温度分档：低于 50°C 为 20%，50/65/75/85/95°C 起分别为 50%/70%/80%/90%/100%。"},
@@ -208,8 +208,9 @@ Description describe(const QString &id)
         }};
     }
     return {QStringLiteral("GPU 风扇 · %1").arg(pci),
-            {{"auto", "自动"}, {"70", "固定 70%"}, {"85", "固定 85%"}, {"100", "固定 100%"}}, {
-        {"auto", "由显卡根据温度自动调节转速。"},
+            {{"auto", "自动"}, {"firmware-auto", "驱动自动"}, {"70", "固定 70%"}, {"85", "固定 85%"}, {"100", "固定 100%"}}, {
+        {"auto", "按 GPU 温度分档：低于 50°C 为 20%，50/65/75/85/95°C 起分别为 50%/70%/80%/90%/100%。"},
+        {"firmware-auto", "系统服务停止或温度不可用时，使用显卡驱动自动调速。"},
         {"70", "固定 PWM 占空比 70%。观察温度，测试完可恢复自动。"},
         {"85", "固定 PWM 占空比 85%。噪音可能上升，转速以实际 RPM 为准。"},
         {"100", "固定 PWM 占空比 100%。适合短时散热测试。"}
@@ -916,6 +917,8 @@ private:
         if (selected < 0) {
             const auto label = actual.isEmpty() ? (id.startsWith("monitor:input:")
                 ? QStringLiteral("输入源未确认") : QStringLiteral("当前值暂无"))
+                : actual == QStringLiteral("firmware-auto") ? (id.startsWith("cpu-fan:")
+                    ? QStringLiteral("主板自动") : QStringLiteral("驱动自动"))
                 : (id.startsWith("fan:") || id.startsWith("cpu-fan:")) && actual.toInt() > 0 ? QStringLiteral("手动 %1%").arg(actual)
                 : id == QStringLiteral("dirty-writeback") ? QStringLiteral("%1 秒").arg(actual.toInt() / 100.0)
                 : id == QStringLiteral("laptop-mode") ? QStringLiteral("%1 秒").arg(actual)

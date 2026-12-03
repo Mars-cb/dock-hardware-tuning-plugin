@@ -1,3 +1,10 @@
+dock-hardware-tuning-plugin (0.2.20) unstable; urgency=medium
+
+  * Apply the same temperature step curve to AMD GPU fans.
+  * Simplify the CPU fan control label.
+
+ -- DDE Hardware Tuning Contributors <noreply@example.invalid>  Thu, 03 Dec 2026 17:00:00 +0800
+
 dock-hardware-tuning-plugin (0.2.19) unstable; urgency=medium
 
   * Apply the configured CPU fan temperature steps with firmware fallback.
